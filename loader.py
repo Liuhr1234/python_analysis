@@ -25,381 +25,296 @@ from dataclasses import dataclass
 from collections import defaultdict
 from code_entity import CodeEntity
 from LLM import zhipuCaller
+from config import config
 class CodeEntityStorage:
-    """
-    CodeEntity的外存存储系统
-    使用列式存储 + 索引 + 压缩
-    
-    # 固定长度的字段格式
-    FIELD_FORMATS = {
-        'id': 'Q',           # 8字节无符号整数
-        'start_line': 'I',   # 4字节无符号整数
-        'end_line': 'I',     # 4字节无符号整数
-        'start_col': 'H',    # 2字节无符号短整
-        'end_col': 'H',      # 2字节无符号短整
-        'type_code': 'B',    # 1字节类型编码
-        'parent_id': 'Q',    # 8字节父节点ID
-        'connect_type': 'B', # 1字节连接类型编码
-    }
-    
-    # 变长字段单独存储
-    VARIABLE_FIELDS = ['file_path', 'name']
-    """
+    """代码实体存储 - 二进制文件 + Neo4j CSV导出"""
 
-    def __init__(self, base_dir: str, neo4j_dir: str, page_size_kb: int = 64):
+    # 固定大小记录格式: QIIHHIIHHBQBQ (64字节)
+    RECORD_FORMAT = 'QIIHHIIHHBQBQ'
+    RECORD_SIZE = 64
+
+    def __init__(self, base_dir: str, neo4j_dir: str):
         self.llm = zhipuCaller()
         self.base_dir = base_dir
         self.neo4j_dir = neo4j_dir
-        self.page_size = page_size_kb * 1024
-        self.root_size = 64
-        self.node_size = 64
-        self.link_size = 32
-        # 创建目录
-        for subdir in ['data', 'index', 'metadata', 'cache']:
-            os.makedirs(os.path.join(base_dir, subdir), exist_ok=True)
-        for subdir in ['node', 'root', 'link', 'index']:
-            os.makedirs(os.path.join(neo4j_dir, subdir), exist_ok=True)
+
+        # 记录大小
+        self.root_size = self.RECORD_SIZE
+        self.node_size = self.RECORD_SIZE
+
+        # 初始化目录
+        self._init_directories()
+
         # 文件路径
         self.root_dir = os.path.join(base_dir, 'root')
-        os.makedirs(self.root_dir, exist_ok=True)
         self.node_dir = os.path.join(base_dir, 'node')
-        os.makedirs(self.node_dir, exist_ok=True)
-        self.meta_file = os.path.join(base_dir, 'metadata', 'meta.bin')
-        self.data_file = os.path.join(base_dir, 'data', 'entities.bin')
-        self.var_file = os.path.join(base_dir, 'data', 'variables.bin')
-        
-        # 索引文件
-        self.index_files = {
-            'file': os.path.join(base_dir, 'index', 'by_file.idx'),
-            'type': os.path.join(base_dir, 'index', 'by_type.idx'),
-            'name': os.path.join(base_dir, 'index', 'by_name.idx'),
-            'spatial': os.path.join(base_dir, 'index', 'spatial.idx'),
-            'parent': os.path.join(base_dir, 'index', 'parent.idx'),
-            'range': os.path.join(base_dir, 'index', 'range.idx')
-        }
-        # 内存缓存
-        self.cache = {}
-        self.max_cache_size = 10000
-        # 文件表
+
+        # 文件表和计数
         self.file_table = {}
         self.file_count = 0
-        # 统计信息
-        self.stats = {
-            'entity_count': 0,
-            'file_count': 0,
-            'type_dist': defaultdict(int)
-        }
-        
-        # 类型编码映射
-        self.type_codes = {
-            'class': 1,
-            'function': 2,
-            'call':3
-        }
-        self.reverse_type_codes = {v: k for k, v in self.type_codes.items()}
+
+        # 类型编码
+        self.type_codes = {'class': 1, 'function': 2, 'call': 3}
         self.next_type_code = 4
-        
+
         # 连接类型编码
-        self.connect_codes = {
-            'belong': 1,
-            'call': 2,
-            'inherit': 3,
-            'import': 4,
-            'reference': 5
-        }
+        self.connect_codes = {'belong': 1, 'call': 2, 'inherit': 3, 'import': 4, 'reference': 5}
         self.next_connect_code = 6
-        self.reverse_connect_codes = {v: k for k, v in self.connect_codes.items()}
-        
-        self._init_storage()
+
+        # 索引缓存 - 避免重复构建
+        self._root_index_cache = {}
+
+    def _init_directories(self):
+        """初始化所有必需的目录"""
+        for subdir in ['root', 'node']:
+            os.makedirs(os.path.join(self.base_dir, subdir), exist_ok=True)
+        for subdir in ['node', 'root', 'link']:
+            os.makedirs(os.path.join(self.neo4j_dir, subdir), exist_ok=True)
 
     def get_file_count(self):
         return self.file_count
-    
-    def _init_storage(self):
-        """初始化存储文件"""
-        if not os.path.exists(self.meta_file):
-            # 创建新的存储
-            self._create_new_storage()
-        else:
-            # 加载现有存储
-            self._load_metadata()
-    
-    def _create_new_storage(self):
-        """创建新的存储文件"""
-        with open(self.meta_file, 'wb') as f:
-            # 写入魔数和版本
-            f.write(b'CODEENTITY\x00')  # 魔数
-            f.write(struct.pack('I', 1))  # 版本
-            
-            # 写入初始统计信息
-            stats_data = pickle.dumps(self.stats)
-            f.write(struct.pack('I', len(stats_data)))
-            f.write(stats_data)
-            
-            # 写入类型编码
-            type_data = pickle.dumps(self.type_codes)
-            f.write(struct.pack('I', len(type_data)))
-            f.write(type_data)
-    
-    def _load_metadata(self):
-        """加载元数据"""
-        with open(self.meta_file, 'rb') as f:
-            magic = f.read(11)
-            if magic != b'CODEENTITY\x00':
-                raise ValueError("无效的文件格式")
-            
-            version = struct.unpack('I', f.read(4))[0]
-            
-            stats_len = struct.unpack('I', f.read(4))[0]
-            self.stats = pickle.loads(f.read(stats_len))
-            
-            type_len = struct.unpack('I', f.read(4))[0]
-            self.type_codes = pickle.loads(f.read(type_len))
-            self.reverse_type_codes = {v: k for k, v in self.type_codes.items()}
-            self.next_type_code = max(self.type_codes.values(), default=0) + 1
 
     def get_file_table(self):
-        """获取文件表"""
         return self.file_table
-    def file_path_standardize(self, file_name):
+
+    @staticmethod
+    def file_path_standardize(file_name):
+        """标准化文件路径"""
         return file_name.replace('\\', '/')
 
-    def _write_variable_fields(self, entity, kind=None) -> int:
+    def _get_or_create_type_code(self, type_name: str) -> int:
+        """获取或创建类型编码"""
+        if type_name not in self.type_codes:
+            self.type_codes[type_name] = self.next_type_code
+            self.next_type_code += 1
+        return self.type_codes[type_name]
+
+    def _get_or_create_connect_code(self, connect_type: str) -> int:
+        """获取或创建连接类型编码"""
+        if connect_type not in self.connect_codes:
+            self.connect_codes[connect_type] = self.next_connect_code
+            self.next_connect_code += 1
+        return self.connect_codes[connect_type]
+
+    def _write_variable_fields(self, entity, file_id: int, is_node: bool = False) -> int:
         """写入变长字段，返回偏移量"""
-        with open(self.node_dir+'/node_var'+str(self.file_count)+'.bin', 'ab') as f:
-            # 记录当前偏移
+        var_file = os.path.join(self.node_dir, f'node_var{file_id}.bin')
+        with open(var_file, 'ab') as f:
             offset = f.tell()
-            var_data = {
-                'file_path': entity.file_path,
-                'name': entity.name
-            }
-            if kind == 'node':
-                # 序列化变长字段
-                var_data['defination_file_path'] = entity.defination_range['absolutePath'] if entity.defination_range else "NONE"
-            
+            var_data = {'file_path': entity.file_path, 'name': entity.name}
+
+            if is_node and entity.defination_range:
+                var_data['defination_file_path'] = entity.defination_range.get('absolutePath', 'NONE')
+
             # 压缩存储
             serialized = json.dumps(var_data).encode('utf-8')
             compressed = zlib.compress(serialized, level=3)
-            
-            # 写入长度和数据
+
             f.write(struct.pack('I', len(compressed)))
             f.write(compressed)
-            
             return offset
 
-    def _read_variable_fields(self, offset: int, file_id: int) -> Dict[str, str]:
+    def _read_variable_fields(self, offset: int, file_id: int) -> dict:
         """读取变长字段"""
-        with open(self.node_dir+'/node_var'+str(file_id)+'.bin', 'rb') as f:
+        var_file = os.path.join(self.node_dir, f'node_var{file_id}.bin')
+        with open(var_file, 'rb') as f:
             f.seek(offset)
-            
-            # 读取长度
             length = struct.unpack('I', f.read(4))[0]
-            # 读取压缩数据
             compressed = f.read(length)
-            
-            # 解压和解码
             serialized = zlib.decompress(compressed)
             return json.loads(serialized.decode('utf-8'))
    
-    def store_file(self, roots ,points ,file_path):
-        node_num=0 
-        # 添加文件表项
-        self.file_table[file_path]={'file_id':self.file_count,'node_num':0,'root_num':0}
-        #添加根节点表项
-        #写入bin
-        with open(self.root_dir+'/root'+str(self.file_count)+'.bin', 'ab') as f:
-            print("===========roots===========")
-            for root in roots:
-                self.file_table[file_path]['root_num']+=1
-                # 编码类型
-                if root.type not in self.type_codes:
-                    self.type_codes[root.type] = self.next_type_code
-                    self.reverse_type_codes[self.next_type_code] = root.type
-                    self.next_type_code += 1
-                type_code = self.type_codes[root.type]
-                # 编码连接类型
-                if root.connect_type not in self.connect_codes:
-                    self.connect_codes[root.connect_type] = self.next_connect_code
-                    self.reverse_connect_codes[self.next_connect_code] = root.connect_type
-                    self.next_connect_code += 1
-                connect_code = self.connect_codes[root.connect_type]
-                var_offset = self._write_variable_fields(root)
-                print("  ", root.name, root.id, root.start_line, root.end_line, root.start_col, root.end_col, type_code, root.parent_id ,connect_code, var_offset)
-                # 打包数据
-                data = struct.pack(
-                    'QIIHHIIHHBQBQ',  # 对应FIELD_FORMATS的顺序
-                    root.id,
-                    root.start_line,
-                    root.end_line,
-                    root.start_col,
-                    root.end_col,
-                    root.defination_range['start_line'] if root.defination_range else 0,
-                    root.defination_range['end_line'] if root.defination_range else 0,
-                    root.defination_range['start_col'] if root.defination_range else 0,
-                    root.defination_range['end_col'] if root.defination_range else 0,
-                    type_code,
-                    root.parent_id if root.parent_id>=0 else root.id,
-                    connect_code,
-                    var_offset
-                )
-            
-                f.write(data)
-        #写入csv
-        with open(self.neo4j_dir+ '/root/root' + str(self.file_count) +'.csv', 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(['id','name', 'type','file_id', 'parent_id', 'end_line', 'start_line', 'end_col', 'start_col', 'defination_range_start_line', 'defination_range_end_line', 'defination_range_start_col', 'defination_range_end_col', 'source_code',"LLM_return"])
-            
-            for root in roots:
-                llm_return = 'sth'
-                if(root.type == 'function'):
-                    llm_return = self.llm.get_ori_(root.source_code)
-                writer.writerow([root.id, root.name, root.type ,self.file_count, root.parent_id if root.parent_id>=0 else root.id,
-                    root.start_line,
-                    root.end_line,
-                    root.start_col,
-                    root.end_col,
-                    root.defination_range['start_line'] if root.defination_range else 0,
-                    root.defination_range['end_line'] if root.defination_range else 0,
-                    root.defination_range['start_col'] if root.defination_range else 0,
-                    root.defination_range['end_col'] if root.defination_range else 0,
-                    root.source_code,
-                    llm_return])
-        #添加节点表项
-        #写入bin
-        with open(self.node_dir+'/node'+str(self.file_count)+'.bin', 'wb') as f:
-            #print("=========points==========")
-            for root in points:
-                self.file_table[file_path]['node_num']+=1
-                # 编码类型
-                if root.type not in self.type_codes:
-                    self.type_codes[root.type] = self.next_type_code
-                    self.reverse_type_codes[self.next_type_code] = root.type
-                    self.next_type_code += 1
-                type_code = self.type_codes[root.type]
-        
-                # 编码连接类型
-                if root.connect_type not in self.connect_codes:
-                    self.connect_codes[root.connect_type] = self.next_connect_code
-                    self.reverse_connect_codes[self.next_connect_code] = root.connect_type
-                    self.next_connect_code += 1
-                connect_code = self.connect_codes[root.connect_type]
-                #print(var_offset, root.name, root.id, root.start_line, root.end_line, root.start_col) 
-                #print(root.defination_range)
-                #print(root.defination_range['range']['start']['line'] if root.defination_range else 0,
-                #    root.defination_range['range']['end']['line'] if root.defination_range else 0,
-                #    root.defination_range['range']['start']['character'] if root.defination_range else 0,
-                #    root.defination_range['range']['end']['character'] if root.defination_range else 0,
-                #    root.type, root.connect_type)
-                var_offset = self._write_variable_fields(root,'node')
-                # 打包数据
-                data = struct.pack(
-                    'QIIHHIIHHBQBQ',  
-                    node_num,
-                    root.start_line,
-                    root.end_line,
-                    root.start_col,
-                    root.end_col,
-                    root.defination_range['range']['start']['line'] if root.defination_range else 0,
-                    root.defination_range['range']['end']['line'] if root.defination_range else 0,
-                    root.defination_range['range']['start']['character'] if root.defination_range else 0,
-                    root.defination_range['range']['end']['character'] if root.defination_range else 0,
-                    type_code,
-                    root.parent_id if isinstance(root.parent_id, int) else 0,
-                    connect_code,
-                    var_offset
-                )
-                node_num += 1
-            
-                f.write(data)
-        node_num = 0
-        #写入csv
-        with open(self.neo4j_dir+ '/node/node' + str(self.file_count) +'.csv', 'w', newline='', encoding='utf-8') as f:
+    def _pack_entity_data(self, entity, entity_id: int, type_code: int, connect_code: int, var_offset: int) -> bytes:
+        """打包实体数据为二进制格式"""
+        def_range = entity.defination_range or {}
+        return struct.pack(
+            self.RECORD_FORMAT,
+            entity_id,
+            entity.start_line,
+            entity.end_line,
+            entity.start_col,
+            entity.end_col,
+            def_range.get('start_line', 0),
+            def_range.get('end_line', 0),
+            def_range.get('start_col', 0),
+            def_range.get('end_col', 0),
+            type_code,
+            entity.parent_id if entity.parent_id >= 0 else entity_id,
+            connect_code,
+            var_offset
+        )
 
+    def _store_roots(self, roots: List[CodeEntity], file_id: int):
+        """存储根节点（Module/Class/Function）"""
+        bin_path = os.path.join(self.root_dir, f'root{file_id}.bin')
+        csv_path = os.path.join(self.neo4j_dir, 'root', f'root{file_id}.csv')
+
+        # 写入二进制文件
+        with open(bin_path, 'ab') as f:
+            for root in roots:
+                type_code = self._get_or_create_type_code(root.type)
+                connect_code = self._get_or_create_connect_code(root.connect_type)
+                var_offset = self._write_variable_fields(root, file_id, is_node=False)
+                data = self._pack_entity_data(root, root.id, type_code, connect_code, var_offset)
+                f.write(data)
+
+        # 写入CSV文件（用于Neo4j导入）
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['id','name', 'file_id', 'parent_id'])
-            for point in points:
-                writer.writerow([node_num, point.name, self.file_count, point.parent_id if root.parent_id>=0 else root.id])
-                node_num += 1
-        #TODO:添加文件范围索引
-        self.file_count+=1
+            writer.writerow(['id', 'name', 'type', 'file_id', 'parent_id', 'start_line', 'end_line',
+                           'start_col', 'end_col', 'defination_range_start_line', 'defination_range_end_line',
+                           'defination_range_start_col', 'defination_range_end_col', 'source_code', 'LLM_return'])
+
+            for root in roots:
+                llm_return = self.llm.get_ori_(root.source_code) if root.type == 'function' else 'sth'
+                def_range = root.defination_range or {}
+                writer.writerow([
+                    root.id, root.name, root.type, file_id,
+                    root.parent_id if root.parent_id >= 0 else root.id,
+                    root.start_line, root.end_line, root.start_col, root.end_col,
+                    def_range.get('start_line', 0), def_range.get('end_line', 0),
+                    def_range.get('start_col', 0), def_range.get('end_col', 0),
+                    root.source_code, llm_return
+                ])
+
+    def _store_nodes(self, points: List[CodeEntity], file_id: int):
+        """存储节点（调用、变量等）"""
+        bin_path = os.path.join(self.node_dir, f'node{file_id}.bin')
+        csv_path = os.path.join(self.neo4j_dir, 'node', f'node{file_id}.csv')
+
+        # 写入二进制文件
+        with open(bin_path, 'wb') as f:
+            for idx, point in enumerate(points):
+                type_code = self._get_or_create_type_code(point.type)
+                connect_code = self._get_or_create_connect_code(point.connect_type)
+                var_offset = self._write_variable_fields(point, file_id, is_node=True)
+
+                def_range = point.defination_range or {}
+                data = struct.pack(
+                    self.RECORD_FORMAT,
+                    idx,
+                    point.start_line,
+                    point.end_line,
+                    point.start_col,
+                    point.end_col,
+                    def_range.get('range', {}).get('start', {}).get('line', 0),
+                    def_range.get('range', {}).get('end', {}).get('line', 0),
+                    def_range.get('range', {}).get('start', {}).get('character', 0),
+                    def_range.get('range', {}).get('end', {}).get('character', 0),
+                    type_code,
+                    point.parent_id if isinstance(point.parent_id, int) else 0,
+                    connect_code,
+                    var_offset
+                )
+                f.write(data)
+
+        # 写入CSV文件
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['id', 'name', 'file_id', 'parent_id'])
+            for idx, point in enumerate(points):
+                writer.writerow([idx, point.name, file_id, point.parent_id if point.parent_id >= 0 else idx])
+
+    def store_file(self, roots: List[CodeEntity], points: List[CodeEntity], file_path: str):
+        """存储一个文件的所有实体"""
+        file_id = self.file_count
+        self.file_table[file_path] = {
+            'file_id': file_id,
+            'root_num': len(roots),
+            'node_num': len(points)
+        }
+
+        print(f"===========roots=========== (file {file_id})")
+        self._store_roots(roots, file_id)
+        self._store_nodes(points, file_id)
+
+        self.file_count += 1
         
     def link_all_definations(self):
         #print("linking all...")
         for i in range(self.file_count):
             self.link_definations(i)
         #print("all linked.")
-    def link_definations(self, file_id):
-        #print(" ",file_id,"linking...")
-        requests = {}
-        definitions = []
-        node_id = 0
-        # 读取所有请求
-        with open(self.node_dir+'/node'+str(file_id)+'.bin', 'rb') as f:
+    def _build_root_index(self, file_id: int) -> dict:
+        """为根节点文件构建索引 - 避免重复扫描，使用缓存"""
+        if file_id in self._root_index_cache:
+            return self._root_index_cache[file_id]
+
+        index = {}
+        root_file = os.path.join(self.root_dir, f'root{file_id}.bin')
+
+        if not os.path.exists(root_file):
+            return index
+
+        with open(root_file, 'rb') as f:
             while True:
-                #f.seek(root_id*self.node_size)
-                # 读取固定字段
+                data = f.read(self.root_size)
+                if len(data) < self.root_size:
+                    break
+                fields = struct.unpack(self.RECORD_FORMAT, data)
+                entity_id, _, _, _, _, dsli, deli, dscol, decol = fields[:9]
+                # 使用定义范围作为键
+                key = (dsli, deli, dscol, decol)
+                index[key] = entity_id
+
+        self._root_index_cache[file_id] = index
+        return index
+
+    def link_definations(self, file_id):
+        """链接定义 - 优化版本，使用索引避免O(n²)复杂度"""
+        node_file = os.path.join(self.node_dir, f'node{file_id}.bin')
+        if not os.path.exists(node_file):
+            return
+
+        requests = defaultdict(list)
+        definitions = []
+
+        # 第一步：读取节点文件，收集所有需要链接的请求
+        with open(node_file, 'rb') as f:
+            entity_id = 0
+            while True:
                 data = f.read(self.node_size)
                 if len(data) < self.node_size:
                     break
-            
-                fields = struct.unpack('QIIHHIIHHBQBQ', data)
-                entity_id, start_line, end_line, start_col, end_col, \
-                dsli,deli,dscol,decol,\
-                type_code, parent_id, connect_code, var_offset = fields
-                #print("     ",entity_id, start_line, end_line, start_col, end_col, \
-                #dsli,deli,dscol,decol,\
-                #type_code, parent_id, connect_code, var_offset)
+
+                fields = struct.unpack(self.RECORD_FORMAT, data)
+                _, _, _, _, _, dsli, deli, dscol, decol, _, _, _, var_offset = fields
+
                 # 读取变长字段
                 var_fields = self._read_variable_fields(var_offset, file_id)
-                #print("     var_fields:",var_fields)
+                path = self.file_path_standardize(var_fields.get('defination_file_path', 'None'))
 
-                # 寻找定义节点
-                path=self.file_path_standardize(var_fields['defination_file_path'])
-                if path =="None":
-                    continue
-                #print("     getting defination_path...", path)
-                if path in self.file_table:
-                    #print("     defination_path:",self.file_table[path])
-                    f_id=self.file_table[path]['file_id']
-                    if f_id not in requests:
-                        requests[f_id]=[]
-                    requests[f_id].append({"entity_id":entity_id,"root_num":self.file_table[path]['root_num'],\
-                                    'dscol':dscol,"decol":decol,"dsli":dsli,"deli":deli})
-                # 外部调用/错误
-                #else:
-                    #print("     can't find!")
-                node_id += 1
-        # 处理需求
-        #print("-- processing requests...")
-        #print(requests)
-        for key, request in requests.items():
-            #print("     processing root",key)
-            with open(self.root_dir+'/root'+str(key)+'.bin', 'rb') as f:
-                for r in request:
-                    f.seek(0)
-                    data = f.read(self.root_size)
-                    while len(data) >= self.root_size:
-                        fields = struct.unpack('QIIHHIIHHBQBQ', data)
-                        entity_id, start_line, end_line, start_col, end_col, \
-                        dsli,deli,dscol,decol,\
-                        type_code, parent_id, connect_code, var_offset = fields
-                        #print(entity_id, start_line, end_line, start_col, end_col, r['dsli'], r['deli'], r['dscol'], r['decol'])
-                        if dsli == r['dsli'] and deli == r['deli'] and dscol == r['dscol'] and decol == r['decol']:
-                            definitions.append({"target":entity_id,"target_file":key, "source":r["entity_id"], "source_file":file_id})
-                            #print(r["entity_id"], "get_entity!", entity_id, key)
-                            break
-                        data = f.read(self.root_size)
-        # 保存所有的调用关系到文件中
-        with open(self.neo4j_dir+ '/link/link' + str(file_id) +'.csv', 'w', newline='', encoding='utf-8') as f:
+                if path != "None" and path in self.file_table:
+                    f_id = self.file_table[path]['file_id']
+                    requests[f_id].append({
+                        "entity_id": entity_id,
+                        "key": (dsli, deli, dscol, decol)
+                    })
+
+                entity_id += 1
+
+        # 第二步：为每个目标文件构建索引并批量匹配
+        for target_file_id, request_list in requests.items():
+            root_index = self._build_root_index(target_file_id)
+
+            for req in request_list:
+                if req["key"] in root_index:
+                    definitions.append({
+                        "target": root_index[req["key"]],
+                        "target_file": target_file_id,
+                        "source": req["entity_id"],
+                        "source_file": file_id
+                    })
+
+        # 第三步：批量写入CSV
+        link_csv = os.path.join(self.neo4j_dir, 'link', f'link{file_id}.csv')
+        with open(link_csv, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
             writer.writerow(['target', 'source', 'target_file', 'source_file'])
-            for definition in definitions:
-                writer.writerow([definition["target"],
-                    definition["source"],
-                    definition["target_file"],
-                    definition["source_file"]]
-                )
-        #print("  link", file_id, "done with", node_id, "nodes linked.")
+            writer.writerows([
+                [d["target"], d["source"], d["target_file"], d["source_file"]]
+                for d in definitions
+            ])
 
 if __name__ == '__main__':
     loader = CodeEntityStorage("c:/Users/86151/Desktop/dp/old_draft/analyzed_data")

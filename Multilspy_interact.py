@@ -7,37 +7,21 @@ import ast
 class MyMultilspyConfig:
     def __init__(self, abs_path, code_language="python"):
         self.code_language = code_language
-        self.config = MultilspyConfig.from_dict({"code_language": self.code_language}) # Also supports "python", "rust", "csharp", "typescript", "javascript", "go", "dart", "ruby"
+        self.config = MultilspyConfig.from_dict({"code_language": self.code_language})
         self.logger = MultilspyLogger()
         self.lsp = SyncLanguageServer.create(self.config, self.logger, abs_path)
+
     def get_lsp_request_document_symbols(self, relative_path):
         with self.lsp.start_server():
             result = self.lsp.request_document_symbols(relative_path)
         return result
-    def get_lsp_request_references(self, relative_path, line, column):
-        with self.lsp.start_server():
-            result = self.lsp.request_references(relative_path, line, column)
-        return result
-    def get_lsp_request_hover(self, relative_path, line, column):
-        with self.lsp.start_server():
-            result = self.lsp.request_hover(relative_path, line, column)
-        return result
-    def get_lsp_request_definition(self, relative_path, line, column):
-        with self.lsp.start_server():
-            result = self.lsp.request_definition(relative_path, line, column)[0]
-        return result
-    def test1(self, relative_path, line, column):
-        print("test1")
-        with self.lsp.start_server():
-            result = self.lsp.request_definition(relative_path, line, column)[0]
-        return result
+
     def get_all_definition(self, relative_path, ranges):
+        """批量获取所有定义 - 复用同一个server连接"""
         with self.lsp.start_server():
             for l in ranges:
-                #l.show_all()
-                r=self.lsp.request_definition(relative_path, l.end_line-1, l.end_col)[0]
-                #print(r)
-                l.defination_range = r if r!="NONE" else None
+                r = self.lsp.request_definition(relative_path, l.end_line - 1, l.end_col)[0]
+                l.defination_range = r if r != "NONE" else None
     
 if __name__ == '__main__':
     ap="C:/Users/86151/Desktop/dp/python-analysis/test_codes/"

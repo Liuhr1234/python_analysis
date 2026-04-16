@@ -69,10 +69,86 @@ class Treebuilder:
       return "\n".join(result)
 
     def get_pid(self, node):
+        """获取父节点ID"""
         p = node.parent
-        while p.type !="Module" and p.type!="class":
+        while p.type != "Module" and p.type != "class":
             p = p.parent
         return p.id
+
+    def _create_entity(self, node, entity_type: str, name: str, parent, connect_type: str):
+        """创建实体的通用方法"""
+        new_point = CodeEntity(
+            self.path, entity_type, node.lineno, node.end_lineno,
+            node.col_offset, node.end_col_offset, name, parent,
+            connect_type=connect_type, id=self.count
+        )
+        new_point.set_source_code(self.read_range_from_string(
+            node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+        ))
+        self.count += 1
+        return new_point
+
+    def _classify_and_store_variable(self, node, name: str, parent, connect_type: str):
+        """根据作用域分类并存储变量"""
+        if parent.type == "Module" and connect_type == "direct_belong_module":
+            entity_type = "global_Module"
+            new_point = CodeEntity(
+                self.path, entity_type, node.lineno, node.end_lineno,
+                node.col_offset, node.end_col_offset, name, parent,
+                connect_type=connect_type, id=len(self.type31)
+            )
+            new_point.set_source_code(self.read_range_from_string(
+                node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+            ))
+            self.type31.append(new_point)
+        elif (parent.type == "class" or parent.type == "function_init") and connect_type == "belong":
+            entity_type = "global_Class"
+            new_point = CodeEntity(
+                self.path, entity_type, node.lineno, node.end_lineno,
+                node.col_offset, node.end_col_offset, name, parent,
+                connect_type=connect_type, id=len(self.type32)
+            )
+            new_point.set_source_code(self.read_range_from_string(
+                node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+            ))
+            self.type32.append(new_point)
+        else:
+            entity_type = "local"
+            new_point = CodeEntity(
+                self.path, entity_type, node.lineno, node.end_lineno,
+                node.col_offset, node.end_col_offset, name, parent,
+                connect_type=connect_type, id=len(self.type5)
+            )
+            new_point.set_source_code(self.read_range_from_string(
+                node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+            ))
+            new_point.set_def_id(self.get_pid(new_point))
+            self.type5.append(new_point)
+
+    def _create_control_flow_entity(self, node, entity_type: str, name: str, parent, connect_type: str):
+        """创建控制流实体（for/while/if/with等）"""
+        if parent.type == "class" or parent.type == "Module":
+            new_point = CodeEntity(
+                self.path, entity_type, node.lineno, node.end_lineno,
+                node.col_offset, node.end_col_offset, name, parent,
+                connect_type=connect_type, id=len(self.type4)
+            )
+            new_point.set_source_code(self.read_range_from_string(
+                node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+            ))
+            self.type4.append(new_point)
+        else:
+            new_point = CodeEntity(
+                self.path, entity_type, node.lineno, node.end_lineno,
+                node.col_offset, node.end_col_offset, name, parent,
+                connect_type=connect_type, id=len(self.type5)
+            )
+            new_point.set_source_code(self.read_range_from_string(
+                node.lineno, node.col_offset + 1, node.end_lineno, node.end_col_offset
+            ))
+            new_point.set_def_id(self.get_pid(new_point))
+            self.type5.append(new_point)
+        return new_point
 
 # In[10]: 主要根节点
     def _analyze_node(self, node, parent=None, connect_type="belong"):
@@ -241,153 +317,58 @@ class Treebuilder:
         self.points.append(new_point)
 
     def _analyze_assign(self, node, parent=None, connect_type="belong"):
-        #print("Assign:", node.col_offset,node.end_col_offset)
-        if isinstance(node.targets[0], ast.Name):#对定义的处理
-            #若为全局变量（直接从属Module的定义式）作为根节点存储
-            if parent.type=="Module" and connect_type=="direct_belong_module":
-                new_point = CodeEntity(self.path, "global_Module", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.targets[0].id, parent, connect_type=connect_type, id=len(self.type31))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type31.append(new_point)
-            elif (parent.type=="class" or parent.type=="function_init")  and connect_type=="belong":
-                new_point = CodeEntity(self.path, "global_Class", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.targets[0].id, parent, connect_type=connect_type, id=len(self.type32))
-                
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type32.append(new_point)
-            else:
-                new_point = CodeEntity(self.path, "local", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.targets[0].id, parent, connect_type=connect_type, id=len(self.type5))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.set_def_id(self.get_pid(new_point))
-                self.type5.append(new_point)
+        """分析赋值语句"""
+        if isinstance(node.targets[0], ast.Name):
+            self._classify_and_store_variable(node, node.targets[0].id, parent, connect_type)
         elif isinstance(node.targets[0], ast.Attribute):
             self._analyze_attribute(node.targets[0], parent=parent, connect_type="assign_target")
         self._analyze_node(node.value, parent=parent, connect_type="assign_value")
-            
+
     def _analyze_augassign(self, node, parent=None, connect_type="belong"):
-        #print("AugAssign:", node.col_offset,node.end_col_offset)
+        """分析增强赋值语句"""
         self._analyze_node(node.target, parent=parent, connect_type=connect_type)
         self._analyze_node(node.value, parent=parent, connect_type=connect_type)
 
     def _analyze_annassign(self, node, parent=None, connect_type="belong"):
-        #print("AnnAssign:", node.col_offset,node.end_col_offset)
-        if isinstance(node.target, ast.Name):#对定义的处理
-            #若为全局变量（直接从属Module的定义式）作为根节点存储
-            if parent.type=="Module" and connect_type=="direct_belong_module":
-                new_point = CodeEntity(self.path, "global_Module", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.target.id, parent, connect_type=connect_type, id=len(self.type31))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type31.append(new_point)
-            elif (parent.type=="class" or parent.type=="function_init")  and connect_type=="belong":
-                new_point = CodeEntity(self.path, "global_Class", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.target.id, parent, connect_type=connect_type, id=len(self.type32))
-                
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type32.append(new_point)
-            else:
-                new_point = CodeEntity(self.path, "local", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.target.id, parent, connect_type=connect_type, id=len(self.type5))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.set_def_id(self.get_pid(new_point))
-                self.type5.append(new_point)
+        """分析类型注解赋值语句"""
+        if isinstance(node.target, ast.Name):
+            self._classify_and_store_variable(node, node.target.id, parent, connect_type)
         elif isinstance(node.target, ast.Attribute):
             self._analyze_attribute(node.target, parent=parent, connect_type="assign_target")
         if hasattr(node, "value"):
             self._analyze_node(node.value, parent=parent, connect_type="assign_value")
 
     def _analyze_starred(self, node, parent=None, connect_type="belong"):
-        #print("Star:", node.col_offset,node.end_col_offset)
-        if isinstance(node.value, ast.Name):#对定义的处理
-            #若为全局变量（直接从属Module的定义式）作为根节点存储
-            if parent.type=="Module" and connect_type=="direct_belong_module":
-                new_point = CodeEntity(self.path, "global_Module", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.value.id, parent, connect_type=connect_type, id=len(self.type31))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type31.append(new_point)
-            elif (parent.type=="class" or parent.type=="function_init")  and connect_type=="belong":
-                new_point = CodeEntity(self.path, "global_Class", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.value.id, parent, connect_type=connect_type, id=len(self.type32))
-                
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                self.type32.append(new_point)
-            else:
-                new_point = CodeEntity(self.path, "local", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, node.value.id, parent, connect_type=connect_type, id=len(self.type5))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.set_def_id(self.get_pid(new_point))
-                self.type5.append(new_point)
+        """分析星号表达式"""
+        if isinstance(node.value, ast.Name):
+            self._classify_and_store_variable(node, node.value.id, parent, connect_type)
         elif isinstance(node.value, ast.Attribute):
             self._analyze_attribute(node.value, parent=parent, connect_type="assign_target")
 
 # In[12]: 循环与条件判定
     def _analyze_for(self, node, parent=None, connect_type="belong"):
         #print("For:", node.col_offset,node.end_col_offset)
-        if parent.type == "class" or parent.type == "Module":
-            new_point = CodeEntity(self.path, "For", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "for"+parent.type, parent, connect_type=connect_type, id=len(self.type4))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            self.type4.append(new_point)
-        else:
-            new_point = CodeEntity(self.path, "For", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "for"+parent.type, parent, connect_type=connect_type, id=len(self.type5))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            new_point.set_def_id(self.get_pid(new_point))
-            self.type5.append(new_point)
+        self._create_control_flow_entity(node, "For", "for" + parent.type, parent, connect_type)
         for n in node.body:
             self._analyze_node(n, parent=parent, connect_type="for_body")
         self._analyze_node(node.iter, parent=parent, connect_type="for_condition")
-    
+
     def _analyze_asyncfor(self, node, parent=None, connect_type="belong"):
         #print("AsyncFor:", node.col_offset,node.end_col_offset)
-        if parent.type == "class" or parent.type == "Module":
-                new_point = CodeEntity(self.path, "asyncFor", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "asyncfor", parent, connect_type=connect_type, id=len(self.type4))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.show_all()
-                self.type4.append(new_point)
-        else:
-                new_point = CodeEntity(self.path, "asyncFor", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "asyncfor", parent, connect_type=connect_type, id=len(self.type5))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.set_def_id(self.get_pid(new_point))
-                self.type5.append(new_point)
+        self._create_control_flow_entity(node, "asyncFor", "asyncfor", parent, connect_type)
         for n in node.body:
             self._analyze_node(n, parent=parent, connect_type="for_body")
         self._analyze_node(node.iter, parent=parent, connect_type="for_condition")
 
     def _analyze_while(self, node, parent=None, connect_type="belong"):
         #print("While:", node.col_offset,node.end_col_offset)
-        if parent.type == "class" or parent.type == "Module":
-                new_point = CodeEntity(self.path, "while", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "while"+parent.type, parent, connect_type=connect_type, id=len(self.type4))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.show_all()
-                self.type4.append(new_point)
-        else:
-            new_point = CodeEntity(self.path, "while", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "while"+parent.type, parent, connect_type=connect_type, id=len(self.type5))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            new_point.set_def_id(self.get_pid(new_point))
-            self.type5.append(new_point)
+        self._create_control_flow_entity(node, "while", "while" + parent.type, parent, connect_type)
         self._analyze_node(node.test, parent=parent, connect_type="while")
 
     def _analyze_if(self, node, parent=None, connect_type="belong"):
         #print("If:", node.col_offset,node.end_col_offset)
         #ignore test condition
-        #self._analyze_node(node.test, parent=parent, connect_type=connect_type)
-        if parent.type == "class" or parent.type == "Module":
-                new_point = CodeEntity(self.path, "if", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "if"+parent.type, parent, connect_type=connect_type, id=len(self.type4))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.show_all()
-                self.type4.append(new_point)
-        else:
-            new_point = CodeEntity(self.path, "if", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "if"+parent.type, parent, connect_type=connect_type, id=len(self.type5))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            new_point.set_def_id(self.get_pid(new_point))
-            self.type5.append(new_point)
+        self._create_control_flow_entity(node, "if", "if" + parent.type, parent, connect_type)
         for child in node.body:
             self._analyze_node(child, parent=parent, connect_type=connect_type)
         if hasattr(node, "orelse"):
@@ -396,36 +377,13 @@ class Treebuilder:
 
     def _analyze_with(self, node, parent=None, connect_type="belong"):
         #print("With:", node.col_offset,node.end_col_offset)
-        if parent.type == "class" or parent.type == "Module":
-                new_point = CodeEntity(self.path, "with", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "with"+parent.type, parent, connect_type=connect_type, id=len(self.type4))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.show_all()
-                self.type4.append(new_point)
-        else:
-            new_point = CodeEntity(self.path, "with", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "with"+parent.type, parent, connect_type=connect_type, id=len(self.type5))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            new_point.set_def_id(self.get_pid(new_point))
-            self.type5.append(new_point)
+        self._create_control_flow_entity(node, "with", "with" + parent.type, parent, connect_type)
         for item in node.items:
             self._analyze_node(item.context_expr, parent=parent, connect_type=connect_type)
 
     def _analyze_asyncwith(self, node, parent=None, connect_type="belong"):
         #print("AsyncWith:", node.col_offset,node.end_col_offset)
-        if parent.type == "class" or parent.type == "Module":
-                new_point = CodeEntity(self.path, "asyncwith", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "asyncwith", parent, connect_type=connect_type, id=len(self.type4))
-                new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-                new_point.show_all()
-                self.type4.append(new_point)
-        else:
-            new_point = CodeEntity(self.path, "asyncwith", node.lineno, node.end_lineno, node.col_offset,
-                                    node.end_col_offset, "asyncwith"+parent.type, parent, connect_type=connect_type, id=len(self.type5))
-            new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-            new_point.set_def_id(self.get_pid(new_point))
-            self.type5.append(new_point)
-        
+        self._create_control_flow_entity(node, "asyncwith", "asyncwith", parent, connect_type)
         for item in node.body:
             self._analyze_node(item, parent=parent, connect_type=connect_type)
         for item in node.items:

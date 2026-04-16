@@ -1,17 +1,11 @@
 from neo4j import GraphDatabase
-import json
 import LLM
 from code_entity import CodeEntity
-
-# 基础设定
-uri = "bolt://localhost:7687"
-user = "neo4j"
-password = "Liu040820"
+from config import config
 
 class Neo4jPoster:
     def __init__(self, uri, user, password):
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        #self.clear_all()
         self.LLM = LLM.zhipuCaller()
         self.recorder = []
         self.file_recorder = []
@@ -50,45 +44,63 @@ class Neo4jPoster:
         self.delete_assign()
 
     def push_up_nodes(self, nodes, type, fid):
-        for node in nodes:
-            if type==31:
-                query = """
-                CREATE (p:type31{id:$id, pid:$pid, name:$name, type:$type, fid:$path, 
-                    start_line:$sl, start_col:$sc, end_line:$el, end_col:$ec})
-                    """
-                with self.driver.session() as session:
-                    session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid), sl=node.start_line, sc=node.start_col, el=node.end_line, ec=node.end_col)
-            elif type==32:
-                query = """
-                CREATE (p:type32{id:$id, pid:$pid, name:$name, type:$type, fid:$path,
-                    start_line:$sl, start_col:$sc, end_line:$el, end_col:$ec})
-                    """
-                with self.driver.session() as session:
-                    session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid), sl=node.start_line, sc=node.start_col, el=node.end_line, ec=node.end_col)
-            elif type==4:
-                query = """
-                CREATE (p:type4{id:$id, pid:$pid, name:$name, type:$type, fid:$path,
-                    start_line:$sl, start_col:$sc, end_line:$el, end_col:$ec})
-                    """
-                with self.driver.session() as session:
-                    session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid), sl=node.start_line, sc=node.start_col, el=node.end_line, ec=node.end_col)
-            elif type==5:
-                query = """
-                CREATE (p:type5{id:$id, pid:$pid, name:$name, type:$type, fid:$path,
-                    start_line:$sl, start_col:$sc, end_line:$el, end_col:$ec, defid:$defid})
-                    """
-                with self.driver.session() as session:
-                    session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid), sl=node.start_line, sc=node.start_col, el=node.end_line, ec=node.end_col, defid=str(node.def_id))
-        for node in nodes:
-            self.connect_to_parent(node)
+        """批量推送节点到Neo4j，减少session开销"""
+        if not nodes:
+            return
+
+        # type5有额外的defid字段
+        if type == 5:
+            query = """UNWIND $batch AS row
+                CREATE (p:type5{id:row.id, pid:row.pid, name:row.name, type:row.type,
+                    fid:row.fid, start_line:row.sl, start_col:row.sc,
+                    end_line:row.el, end_col:row.ec, defid:row.defid})"""
+            batch = [{"id": str(n.id), "pid": str(n.parent_id), "name": n.name,
+                      "type": n.type, "fid": str(fid), "sl": n.start_line,
+                      "sc": n.start_col, "el": n.end_line, "ec": n.end_col,
+                      "defid": str(n.def_id)} for n in nodes]
+        else:
+            label = f"type{type}"
+            query = f"""UNWIND $batch AS row
+                CREATE (p:{label}{{id:row.id, pid:row.pid, name:row.name, type:row.type,
+                    fid:row.fid, start_line:row.sl, start_col:row.sc,
+                    end_line:row.el, end_col:row.ec}})"""
+            batch = [{"id": str(n.id), "pid": str(n.parent_id), "name": n.name,
+                      "type": n.type, "fid": str(fid), "sl": n.start_line,
+                      "sc": n.start_col, "el": n.end_line, "ec": n.end_col} for n in nodes]
+
+        with self.driver.session() as session:
+            session.run(query, batch=batch)
+
+        # 批量建立父子关系
+        self._batch_connect_to_parent(nodes)
+
+    def _batch_connect_to_parent(self, nodes):
+        """批量建立父子关系"""
+        batch = [{"path": n.file_path, "sl": n.start_line, "sc": n.start_col,
+                  "el": n.end_line, "ec": n.end_col, "type": n.type,
+                  "ppath": n.parent.file_path, "psl": n.parent.start_line,
+                  "psc": n.parent.start_col, "pel": n.parent.end_line,
+                  "pec": n.parent.end_col, "ptype": n.parent.type}
+                 for n in nodes if n.parent is not None]
+        if not batch:
+            return
+        query = """UNWIND $batch AS row
+            MATCH (a{path:row.path, start_line:row.sl, start_col:row.sc, end_line:row.el, end_col:row.ec, type:row.type}),
+                  (b{path:row.ppath, start_line:row.psl, start_col:row.psc, end_line:row.pel, end_col:row.pec, type:row.ptype})
+            MERGE (a)-[r:belong_to]->(b)"""
+        with self.driver.session() as session:
+            session.run(query, batch=batch)
 
     def push_decorator_list(self, decorator_list, fid):
-        for node in decorator_list:
-            query = """
-            CREATE (p:decorator{id:$id, pid:$pid, name:$name, type:$type, fid:$path})
-                """
-            with self.driver.session() as session:
-                session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid))
+        """批量推送装饰器节点"""
+        if not decorator_list:
+            return
+        query = """UNWIND $batch AS row
+            CREATE (p:decorator{id:row.id, pid:row.pid, name:row.name, type:row.type, fid:row.fid})"""
+        batch = [{"id": str(n.id), "pid": str(n.parent_id), "name": n.name,
+                  "type": n.type, "fid": str(fid)} for n in decorator_list]
+        with self.driver.session() as session:
+            session.run(query, batch=batch)
 
     def push_up_original_node(self, node:CodeEntity):
         if node.type=="call":
@@ -303,26 +315,12 @@ class Neo4jPoster:
             session.run(query)
 
     def link_all_type(self):
-        query = """match (n:type31) Match(m:root) 
-                where m.id=n.pid and m.file_id=n.fid 
-                merge (n)-[r:belong_to]->(m)"""
+        """批量建立所有类型节点与root的belong_to关系"""
         with self.driver.session() as session:
-            session.run(query)
-        query = """match (n:type32) Match(m:root) 
-                where m.id=n.pid and m.file_id=n.fid 
-                merge (n)-[r:belong_to]->(m)"""
-        with self.driver.session() as session:
-            session.run(query)
-        query = """match (n:type4) Match(m:root) 
-                where m.id=n.pid and m.file_id=n.fid 
-                merge (n)-[r:belong_to]->(m)"""
-        with self.driver.session() as session:
-            session.run(query)
-        query = """match (n:type5) Match(m:root) 
-                where m.id=n.pid and m.file_id=n.fid 
-                merge (n)-[r:belong_to]->(m)"""
-        with self.driver.session() as session:
-            session.run(query)
+            for label in ['type31', 'type32', 'type4', 'type5']:
+                session.run(f"""MATCH (n:{label}), (m:root)
+                    WHERE m.id=n.pid AND m.file_id=n.fid
+                    MERGE (n)-[r:belong_to]->(m)""")
     def link_decorator(self):
         query1 = """match (n:decorator) Match(m:root) 
                 where m.id=n.pid and m.file_id=n.fid 
@@ -512,6 +510,6 @@ class Neo4jPoster:
             
 
 if __name__ == "__main__":
-    neo4j_poster = Neo4jPoster(uri, user, password)
+    neo4j_poster = Neo4jPoster(config.neo4j_uri, config.neo4j_user, config.neo4j_password)
     neo4j_poster.call_link()
     neo4j_poster.module_analysis("ast_neo_main.py")
