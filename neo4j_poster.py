@@ -1,5 +1,6 @@
 from neo4j import GraphDatabase
 import json
+import LLM
 from code_entity import CodeEntity
 
 # 基础设定
@@ -10,7 +11,10 @@ password = "Liu040820"
 class Neo4jPoster:
     def __init__(self, uri, user, password):
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        self.clear_all()
+        #self.clear_all()
+        self.LLM = LLM.zhipuCaller()
+        self.recorder = []
+        self.file_recorder = []
 
     def close(self):
         self.driver.close()
@@ -78,6 +82,14 @@ class Neo4jPoster:
         for node in nodes:
             self.connect_to_parent(node)
 
+    def push_decorator_list(self, decorator_list, fid):
+        for node in decorator_list:
+            query = """
+            CREATE (p:decorator{id:$id, pid:$pid, name:$name, type:$type, fid:$path})
+                """
+            with self.driver.session() as session:
+                session.run(query,id=str(node.id), pid=str(node.parent_id), name=node.name, type=node.type, path=str(fid))
+
     def push_up_original_node(self, node:CodeEntity):
         if node.type=="call":
             need="need_sth"
@@ -132,6 +144,10 @@ class Neo4jPoster:
             query = """Match (n:root{type:"Module",file_id:$f}), 
             (m:root{type:"Module",file_id:$to})--(k{name:$name})
             Merge (k)-[r:import_from]->(n)"""
+            if import_from[2] == "*":
+                query="""Match (n:root{type:"Module",file_id:$f}), 
+            (m:root{type:"Module",file_id:$to})--(k)
+            Merge (k)-[r:import_*_from]->(n)"""
             with self.driver.session() as session:
                 session.run(query, f=str(import_from[0]), to=str(import_from[1]), name=import_from[2])
         for dir in import_dir:
@@ -266,7 +282,8 @@ class Neo4jPoster:
             "end_line: row.end_line,"+\
             "start_col: row.start_col,"+\
             "end_col: row.end_col,"+\
-            "source_code: row.source_code});"
+            "source_code: row.source_code,"+\
+            "LLM_discerption: row.LLM_return});"
         with self.driver.session() as session:
             session.run(query)
     def post_node_file(self, file_path):
@@ -306,7 +323,16 @@ class Neo4jPoster:
                 merge (n)-[r:belong_to]->(m)"""
         with self.driver.session() as session:
             session.run(query)
-
+    def link_decorator(self):
+        query1 = """match (n:decorator) Match(m:root) 
+                where m.id=n.pid and m.file_id=n.fid 
+                merge (n)-[r:belong_to_decorator]->(m)"""
+        query2 = """match (n:decorator) Match(m:root)--(k:root{type:"function"}) 
+                where m.id="0" and k.name = n.name 
+                merge (n)-[r:decorator_call]->(k)"""
+        with self.driver.session() as session:
+            session.run(query1)
+            session.run(query2)
     def link_parent(self):
         query = f"Match (n:root), (m) "+\
             "WHERE n.file_id = m.file_id "+\
@@ -347,18 +373,145 @@ class Neo4jPoster:
     def final_deal(self, file_num, import_froms, import_tree, import_dir, dirs):
         self.post_all_file(file_num)
         self.link_all_type()
+        self.link_decorator()
         self.post_dir(dirs)
         self.import_from_connect(import_froms,import_dir)
         self.import_connect(import_tree)
         self.var_def_link()
+
+
+    def all_function_analysis(self):
+        with self.driver.session() as session:
+            result = session.run(
+                "MATCH (n:root) WHERE n.source_code IS NOT NULL "
+                "RETURN  n.file_id AS file_id, n.id AS node_id, n.source_code AS source_code"
+            )
+            call_list = [(record["file_id"], record["node_id"], record["source_code"]) 
+                    for record in result]
+            for call in call_list:
+                self.LLM.get_ori_(call[2])
+            
+    def call_link(self):
+        with self.driver.session() as session:
+            session.run(
+                """Match (n:node)-[r:defination]->(n1),(n)-[r2:belong]->(n2)
+                    delete n,r,r2
+                    merge (n2)-[:call]->(n1)"""
+            )
+    def module_analysis(self, file_path):
+        if file_path in self.file_recorder:
+            return
+        else:
+            self.file_recorder.append(file_path)
+        with self.driver.session() as session:
+            #获取源代码
+            result0 = session.run("""MATCH (n:root{type:"Module"}) WHERE n.name = $file_path  
+                RETURN  n.source_code AS sc""", file_path=file_path)
+            file_srouce_code = [record["sc"]
+                         for record in result0]
+            #处理调用关系
+            result = session.run(
+                """MATCH (n:root{type:'Module'})-[r:call]->(m:root) WHERE n.name = $file_path  
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption""", file_path=file_path)
+            call_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"]) 
+                         for record in result]
+            #分析全局信息
+            prompt = "我们有如下代码片段，请分析代码的全局信息，并给出代码的LLM描述，不必分析函数和类定义的内容，代码片段如下：\n"+file_srouce_code[0]+"其中"
+            for call in call_list:
+                prompt += "函数"+call[2]+"具有如下功能："+call[3]
+            global_message=self.LLM.get_response(prompt)
+            session.run("""MATCH (n:root{type:"Module"}) WHERE n.name = $file_path  
+                SET n.gm = $gm""", file_path=file_path, gm=global_message)
+            #再处理从属关系
+            result2 = session.run(
+                """MATCH (m:root)-[r:belong]->(n:root{type:"Module"}) WHERE n.name = $file_path  
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption, m.type AS type""", file_path=file_path)
+           
+            belong_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"], record["type"]) 
+                         for record in result2]
+            #传入上层信息分析从属节点
+            for belong in belong_list:
+                print(belong)
+                if belong[4] == "class":
+                    self.class_analysis(belong[0], belong[1], global_message)
+                elif belong[4] == "function":
+                    self.function_analysis(belong[0], belong[1], global_message)
+    
+    def class_analysis(self, fid, id, global_message):
+        print("class",fid, id)
+        if (fid, id) in self.recorder:
+            return
+        else: 
+            self.recorder.append((fid, id))
+        with self.driver.session() as session:
+            #获取源代码
+            result0 = session.run("""MATCH (n:root{type:"class"}) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  n.source_code AS sc""", fid=fid, id=id)
+            file_srouce_code = [record["sc"]
+                         for record in result0]
+            #处理调用关系
+            result = session.run(
+                """MATCH (n:root{type:'class'})-[r:call]->(m:root) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption""",fid=fid, id=id)
+            call_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"]) 
+                         for record in result]
+            #分析全局信息
+            prompt = "我们有如下代码片段，请分析这个类的全局信息，并给出代码的LLM描述，代码片段如下：\n"+file_srouce_code[0]+"其中"
+            for call in call_list:
+                prompt += "函数"+call[2]+"具有如下功能："+call[3]
+            print(prompt)
+            class_global_message=self.LLM.get_response(prompt)
+            session.run("""MATCH (n:root{type:"class"}) WHERE n.file_id = $fid AND n.id = $id
+                SET n.gm = $gm""", fid=fid, id=id, gm=class_global_message)
+             #再处理从属关系
+            result2 = session.run(
+                """MATCH (m:root)-[r:belong]->(n:root{type:"class"}) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption, m.type AS type"""
+                , fid=fid, id=id)
+           
+            belong_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"], record["type"]) 
+                         for record in result2]
+            #传入上层信息分析从属节点
+            for belong in belong_list:
+                if belong[4] == "function":
+                    self.function_analysis(belong[0], belong[1], global_message, class_global_message)
+    def function_analysis(self, fid, id, global_message, class_global_message=None):
+        print("function",fid, id)
+        if (fid,id) in self.recorder:
+            return
+        self.recorder.append((fid,id))
+        with self.driver.session() as session:
+            #获取源代码
+            result0 = session.run("""MATCH (n:root{type:"function"}) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  n.source_code AS sc""", fid=fid, id=id)
+            file_srouce_code = [record["sc"]
+                         for record in result0]
+            #处理调用关系
+            result = session.run(
+                """MATCH (m:root)-[r:call]->(n:root{type:'function'}) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption""",fid=fid, id=id)
+            call_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"]) 
+                         for record in result]
+            #分析函数信息
+            for call in call_list:
+                self.function_analysis(call[0], call[1], global_message, class_global_message)
+            result = session.run(
+                """MATCH (m:root)-[r:call]->(n:root{type:'function'}) WHERE n.file_id = $fid AND n.id = $id
+                RETURN  m.file_id AS file_id, m.id AS node_id, m.name AS fname, m.LLM_discerption AS LLM_discerption""",fid=fid, id=id)
+            call_list = [(record["file_id"], record["node_id"], record["fname"], record["LLM_discerption"]) 
+                         for record in result]
+            #分析全局信息
+            prompt = "我们有如下代码片段，请分析这个类的全局信息，并给出代码的LLM描述，代码片段如下：\n"+file_srouce_code[0]+"其中"
+            for call in call_list:
+                prompt += "函数"+call[2]+"具有如下功能："+call[3]
+            prompt += "这个函数所在的文件具有以下全局信息，"+global_message
+            print(prompt)
+            LLM_discerption=self.LLM.get_response(prompt)
+            session.run("""MATCH (n:root{type:"function"}) WHERE n.file_id = $fid AND n.id = $id
+                SET n.LLM_discerption = $gm""", fid=fid, id=id, gm=LLM_discerption)
+            
+
 if __name__ == "__main__":
     neo4j_poster = Neo4jPoster(uri, user, password)
-    neo4j_poster.clear_all()
-    
-    neo4j_poster.post_root_file("root/root0.csv")
-    neo4j_poster.post_root_file("root/root1.csv")
-    neo4j_poster.post_node_file("node/node0.csv")
-    neo4j_poster.post_node_file("node/node1.csv")
-    neo4j_poster.post_link_file("link/link0.csv")
-    neo4j_poster.post_link_file("link/link1.csv")
-    neo4j_poster.link_parent()
+    neo4j_poster.call_link()
+    neo4j_poster.module_analysis("ast_neo_main.py")

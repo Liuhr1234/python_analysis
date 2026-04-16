@@ -10,8 +10,9 @@ user = "neo4j"
 password = "Liu040820"
 #aim_path = "C:/Users/86151/Desktop/dp/python-analysis/test_codes"
 #aim_path = "C:/Users/86151/Desktop/dp/old_draft/mu_ast_neo4j"
-aim_path = "C:/Users/86151/Desktop/dp/multilspy-main/src"
+#aim_path = "C:/Users/86151/Desktop/dp/multilspy-main/src"
 #aim_path = "C:/Users/86151/Desktop/dp/old_version1"
+aim_path = "C:/Users/86151/AppData/Local/Programs/pyxll-5.12.0-x64-py312/Drisk"
 #abs_path = "C:/Users/86151/Desktop/dp/old_draft/mu_ast_neo4j/detail_analyze13.py"
 
 file_table = {}
@@ -57,17 +58,19 @@ def deal_file(root, file, st: CodeEntityStorage, np:Neo4jPoster, file_id, sp):
     tb = Treebuilder(root+'/', file, file_id, sp)
     tb.build_tree(content)
     st.store_file(tb.get_points(), tb.get_need(), abs_path)
-    np.push_up_nodes(tb.type31,31, file_id)
-    np.push_up_nodes(tb.type32,32, file_id)
-    np.push_up_nodes(tb.type4,4, file_id)
-    np.push_up_nodes(tb.type5,5, file_id)
+    np.push_up_nodes(tb.type31, 31, file_id)
+    np.push_up_nodes(tb.type32, 32, file_id)
+    np.push_up_nodes(tb.type4, 4, file_id)
+    np.push_up_nodes(tb.type5, 5, file_id)
+    np.push_decorator_list(tb.decorator_list, file_id)
     import_claim[file_id] = tb.imports
     #sql_manager.batch_insert(tb.get_points(), tb.get_need(), abs_path, fnum)
     #np.parse(tb.get_points())
 
 if __name__ == '__main__':
+    time1= time.time()
     np = Neo4jPoster(uri, user, password)
-    #np.clear_all()
+    np.clear_all()
     st=CodeEntityStorage("c:/Users/86151/Desktop/dp/old_draft/analyzed_data", "C:/neo4j-community-5.15.0/import")
     #sql_manager = DatabaseManager("c:/Users/86151/Desktop/dp/old_draft/analyzed_data/code_analysis.db")
     ##
@@ -95,3 +98,5 @@ if __name__ == '__main__':
     st.link_all_definations()
     build_import_tree()
     np.final_deal(st.get_file_count(), import_froms, import_tree, import_dir, directories)
+    time2=time.time()
+    print("time:",time2-time1)

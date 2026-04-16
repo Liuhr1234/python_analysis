@@ -24,7 +24,7 @@ import zlib
 from dataclasses import dataclass
 from collections import defaultdict
 from code_entity import CodeEntity
-
+from LLM import zhipuCaller
 class CodeEntityStorage:
     """
     CodeEntity的外存存储系统
@@ -47,6 +47,7 @@ class CodeEntityStorage:
     """
 
     def __init__(self, base_dir: str, neo4j_dir: str, page_size_kb: int = 64):
+        self.llm = zhipuCaller()
         self.base_dir = base_dir
         self.neo4j_dir = neo4j_dir
         self.page_size = page_size_kb * 1024
@@ -246,8 +247,12 @@ class CodeEntityStorage:
         #写入csv
         with open(self.neo4j_dir+ '/root/root' + str(self.file_count) +'.csv', 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['id','name', 'type','file_id', 'parent_id', 'end_line', 'start_line', 'end_col', 'start_col', 'defination_range_start_line', 'defination_range_end_line', 'defination_range_start_col', 'defination_range_end_col', 'source_code'])
+            writer.writerow(['id','name', 'type','file_id', 'parent_id', 'end_line', 'start_line', 'end_col', 'start_col', 'defination_range_start_line', 'defination_range_end_line', 'defination_range_start_col', 'defination_range_end_col', 'source_code',"LLM_return"])
+            
             for root in roots:
+                llm_return = 'sth'
+                if(root.type == 'function'):
+                    llm_return = self.llm.get_ori_(root.source_code)
                 writer.writerow([root.id, root.name, root.type ,self.file_count, root.parent_id if root.parent_id>=0 else root.id,
                     root.start_line,
                     root.end_line,
@@ -257,7 +262,8 @@ class CodeEntityStorage:
                     root.defination_range['end_line'] if root.defination_range else 0,
                     root.defination_range['start_col'] if root.defination_range else 0,
                     root.defination_range['end_col'] if root.defination_range else 0,
-                    root.source_code])
+                    root.source_code,
+                    llm_return])
         #添加节点表项
         #写入bin
         with open(self.node_dir+'/node'+str(self.file_count)+'.bin', 'wb') as f:

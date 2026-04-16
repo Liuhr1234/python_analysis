@@ -434,9 +434,7 @@ class Treebuilder:
 # In[13]: match raise 等（无关紧要）
     def _analyze_match(self, node, parent=None, connect_type="belong"):
         #print("Match:", node.col_offset,node.end_col_offset)
-        new_point = CodeEntity(self.path, "match", node.lineno, node.end_lineno, node.col_offset, node.end_col_offset, "match", parent, connect_type=connect_type)
-        new_point.set_source_code(self.read_range_from_string(node.lineno, node.col_offset+1, node.end_lineno, node.end_col_offset))
-        self.points.append(new_point)
+        self._analyze_node(node.subject, parent=parent, connect_type=connect_type)
 
     def _analyze_raise(self, node, parent=None, connect_type="belong"):
         return 
